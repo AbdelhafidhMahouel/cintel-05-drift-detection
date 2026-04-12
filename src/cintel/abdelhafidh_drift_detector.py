@@ -16,11 +16,12 @@ Purpose
 - Read reference and current system metrics from CSV files.
 - Compare the two datasets using simple summary statistics.
 - Detect meaningful changes in average system behavior.
+- Add error-rate-based drift detection.
 - Provide a simple baseline comparison approach that supports drift detection.
 - Save the comparison summary as CSV artifacts.
 - Log the pipeline process to assist with debugging and transparency.
 
-Terminal command to run this file from the root project folder:
+Terminal command to run this file from the root project folder
 
     uv run python -m cintel.abdelhafidh_drift_detector
 """
@@ -51,15 +52,24 @@ OUTPUT_FILE: Final[Path] = ARTIFACTS_DIR / "drift_summary_abdelhafidh.csv"
 SUMMARY_LONG_FILE: Final[Path] = ARTIFACTS_DIR / "drift_summary_long_abdelhafidh.csv"
 
 # === DEFINE THRESHOLDS ===
-# Modified thresholds to make drift detection more sensitive.
 
-REQUESTS_DRIFT_THRESHOLD: Final[float] = 10.0
-ERRORS_DRIFT_THRESHOLD: Final[float] = 1.0
-LATENCY_DRIFT_THRESHOLD: Final[float] = 500.0
+REQUESTS_DRIFT_THRESHOLD: Final[float] = 20.0
+ERRORS_DRIFT_THRESHOLD: Final[float] = 2.0
+LATENCY_DRIFT_THRESHOLD: Final[float] = 1000.0
+
+# New threshold for error rate drift
+ERROR_RATE_DRIFT_THRESHOLD: Final[float] = 0.01
+
+
+# === DEFINE THE MAIN FUNCTION ===
 
 
 def main() -> None:
-    """Run the pipeline."""
+    """Run the pipeline.
+
+    log_header() logs a standard run header.
+    log_path() logs repo-relative paths (privacy-safe).
+    """
     log_header(LOG, "CINTEL")
 
     LOG.info("========================")
@@ -71,23 +81,32 @@ def main() -> None:
     log_path(LOG, "CURRENT_FILE", CURRENT_FILE)
     log_path(LOG, "OUTPUT_FILE", OUTPUT_FILE)
 
+    # Ensure the artifacts folder exists.
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     log_path(LOG, "ARTIFACTS_DIR", ARTIFACTS_DIR)
 
+    # ----------------------------------------------------
     # STEP 1: READ REFERENCE AND CURRENT CSV INTO DATAFRAMES
+    # ----------------------------------------------------
     reference_df = pl.read_csv(REFERENCE_FILE)
     current_df = pl.read_csv(CURRENT_FILE)
 
     LOG.info(f"Loaded {reference_df.height} reference records")
     LOG.info(f"Loaded {current_df.height} current records")
 
+    # ----------------------------------------------------
     # STEP 2: CALCULATE AVERAGE METRICS FOR EACH PERIOD
+    # ----------------------------------------------------
     reference_summary_df = reference_df.select(
         [
             pl.col("requests").mean().alias("reference_avg_requests"),
             pl.col("errors").mean().alias("reference_avg_errors"),
             pl.col("total_latency_ms").mean().alias("reference_avg_latency_ms"),
         ]
+    ).with_columns(
+        (pl.col("reference_avg_errors") / pl.col("reference_avg_requests"))
+        .round(4)
+        .alias("reference_error_rate")
     )
 
     current_summary_df = current_df.select(
@@ -96,15 +115,23 @@ def main() -> None:
             pl.col("errors").mean().alias("current_avg_errors"),
             pl.col("total_latency_ms").mean().alias("current_avg_latency_ms"),
         ]
+    ).with_columns(
+        (pl.col("current_avg_errors") / pl.col("current_avg_requests"))
+        .round(4)
+        .alias("current_error_rate")
     )
 
+    # ----------------------------------------------------
     # STEP 3: COMBINE THE TWO ONE-ROW SUMMARY TABLES
+    # ----------------------------------------------------
     combined_df: pl.DataFrame = pl.concat(
         [reference_summary_df, current_summary_df],
         how="horizontal",
     )
 
+    # ----------------------------------------------------
     # STEP 4: DEFINE DIFFERENCE RECIPES
+    # ----------------------------------------------------
     requests_mean_difference_recipe: pl.Expr = (
         (pl.col("current_avg_requests") - pl.col("reference_avg_requests"))
         .round(2)
@@ -123,16 +150,27 @@ def main() -> None:
         .alias("latency_mean_difference_ms")
     )
 
-    # STEP 4.1: APPLY THE DIFFERENCE RECIPES
+    error_rate_difference_recipe: pl.Expr = (
+        (pl.col("current_error_rate") - pl.col("reference_error_rate"))
+        .round(4)
+        .alias("error_rate_difference")
+    )
+
+    # ----------------------------------------------------
+    # STEP 4.1: APPLY THE DIFFERENCE RECIPES TO EXPAND THE DATAFRAME
+    # ----------------------------------------------------
     drift_df: pl.DataFrame = combined_df.with_columns(
         [
             requests_mean_difference_recipe,
             errors_mean_difference_recipe,
             latency_mean_difference_recipe,
+            error_rate_difference_recipe,
         ]
     )
 
+    # ----------------------------------------------------
     # STEP 5: DEFINE DRIFT FLAG RECIPES
+    # ----------------------------------------------------
     requests_is_drifting_flag_recipe: pl.Expr = (
         pl.col("requests_mean_difference").abs() > REQUESTS_DRIFT_THRESHOLD
     ).alias("requests_is_drifting_flag")
@@ -145,18 +183,37 @@ def main() -> None:
         pl.col("latency_mean_difference_ms").abs() > LATENCY_DRIFT_THRESHOLD
     ).alias("latency_is_drifting_flag")
 
-    # STEP 5.1: APPLY THE DRIFT FLAG RECIPES
+    error_rate_is_drifting_flag_recipe: pl.Expr = (
+        pl.col("error_rate_difference").abs() > ERROR_RATE_DRIFT_THRESHOLD
+    ).alias("error_rate_is_drifting_flag")
+
+    # ----------------------------------------------------
+    # STEP 5.1: APPLY THE DRIFT FLAG RECIPES TO EXPAND THE DATAFRAME
+    # ----------------------------------------------------
     drift_df = drift_df.with_columns(
         [
             requests_is_drifting_flag_recipe,
             errors_is_drifting_flag_recipe,
             latency_is_drifting_flag_recipe,
+            error_rate_is_drifting_flag_recipe,
         ]
+    )
+
+    # Add an overall drift flag
+    drift_df = drift_df.with_columns(
+        (
+            pl.col("requests_is_drifting_flag")
+            | pl.col("errors_is_drifting_flag")
+            | pl.col("latency_is_drifting_flag")
+            | pl.col("error_rate_is_drifting_flag")
+        ).alias("overall_is_drifting_flag")
     )
 
     LOG.info("Calculated summary differences and drift flags")
 
+    # ----------------------------------------------------
     # STEP 6: SAVE THE FLAT DRIFT SUMMARY AS AN ARTIFACT
+    # ----------------------------------------------------
     drift_df.write_csv(OUTPUT_FILE)
     LOG.info(f"Wrote drift summary file: {OUTPUT_FILE}")
 
@@ -165,7 +222,9 @@ def main() -> None:
     LOG.info("Let's make that a bit nicer to read...")
     LOG.info("All remaining steps are about creating a nicer display.")
 
-    # STEP 6.1: LOG THE SUMMARY ONE FIELD PER LINE
+    # ----------------------------------------------------
+    # OPTIONAL STEP 6.1: LOG THE SUMMARY ONE FIELD PER LINE
+    # ----------------------------------------------------
     drift_summary_dict = drift_df.to_dicts()[0]
 
     LOG.info("========================")
@@ -173,14 +232,17 @@ def main() -> None:
     LOG.info("========================")
     LOG.info("1. Summarize each period with means.")
     LOG.info("2. Compute difference of means.")
-    LOG.info("3. Flag drift if absolute difference of means exceeds a threshold.")
+    LOG.info("3. Compute difference in error rate.")
+    LOG.info("4. Flag drift if absolute difference exceeds a threshold.")
     LOG.info("========================")
 
     LOG.info("Drift summary (one field per line):")
     for field_name, field_value in drift_summary_dict.items():
         LOG.info(f"{field_name}: {field_value}")
 
-    # STEP 7: CREATE A LONG-FORM ARTIFACT FOR DISPLAY
+    # ----------------------------------------------------
+    # OPTIONAL STEP 7: CREATE A LONG-FORM ARTIFACT FOR DISPLAY
+    # ----------------------------------------------------
     drift_summary_long_df = pl.DataFrame(
         {
             "field_name": list(drift_summary_dict.keys()),
@@ -188,7 +250,9 @@ def main() -> None:
         }
     )
 
-    # STEP 7.1: SAVE THE LONG-FORM DRIFT SUMMARY AS AN ARTIFACT
+    # ----------------------------------------------------
+    # OPTIONAL STEP 7.1: SAVE THE LONG-FORM DRIFT SUMMARY AS AN ARTIFACT
+    # ----------------------------------------------------
     drift_summary_long_df.write_csv(SUMMARY_LONG_FILE)
     LOG.info(f"Wrote long summary file: {SUMMARY_LONG_FILE}")
 
@@ -197,6 +261,8 @@ def main() -> None:
     LOG.info("========================")
     LOG.info("END main()")
 
+
+# === CONDITIONAL EXECUTION GUARD ===
 
 if __name__ == "__main__":
     main()
